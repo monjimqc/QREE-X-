@@ -1,0 +1,6 @@
+{
+  "name": "QREE-X ∞ Spatial Agent OS",
+  "description": "Operational 3D XR Spatial Agent OS powered by server-side Gemini multi-model orchestration, search grounding, vector memory, isolated code sandbox, and HITL gates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
