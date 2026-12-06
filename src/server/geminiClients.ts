@@ -7,9 +7,10 @@ let cachedOpenAIClient: OpenAI | null = null;
 let cachedOpenAIKey = '';
 
 export const QREE_MODELS = {
-  FAST_ROUTER: 'gemini-3.1-flash-lite',
-  REASONING_CORE: 'gemini-4-hydrogen',
-  EMBEDDING: 'gemini-embedding-2',
+  FAST_ROUTER: process.env.QREE_MODEL_FAST?.trim() || 'gemini-3.1-flash-lite',
+  REASONING_CORE:
+    process.env.QREE_MODEL_REASONING?.trim() || 'gemini-4-hydrogen',
+  EMBEDDING: process.env.QREE_MODEL_EMBEDDING?.trim() || 'gemini-embedding-2',
 } as const;
 
 export function isGeminiConfigured(): boolean {
@@ -37,7 +38,7 @@ export function getGeminiClient(): GoogleGenAI {
       apiKey,
       httpOptions: {
         headers: {
-          'User-Agent': 'aistudio-build',
+          'User-Agent': 'qree-x-spatial-agent-os',
         },
       },
     });
@@ -134,12 +135,6 @@ export async function generateWithModelFailover(params: {
       !fallbackConfig.thinkingConfig
     ) {
       fallbackConfig.thinkingConfig = {thinkingLevel: ThinkingLevel.LOW};
-    } else if (
-      fallbackConfig &&
-      params.fallbackModel === QREE_MODELS.REASONING_CORE &&
-      !fallbackConfig.thinkingConfig
-    ) {
-      fallbackConfig.thinkingConfig = {thinkingLevel: ThinkingLevel.LOW};
     }
 
     const response = await withExponentialRetry(
@@ -168,15 +163,43 @@ export function extractHttpStatus(error: unknown): number | undefined {
   return undefined;
 }
 
+export function extractErrorCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) return undefined;
+  const code = (error as Record<string, unknown>).code;
+  return typeof code === 'string' ? code : undefined;
+}
+
 export function formatApiError(error: unknown): {
   message: string;
   code: string;
   statusCode: number;
 } {
   const status = extractHttpStatus(error) ?? 500;
+  const errorCode = extractErrorCode(error);
   const rawMessage =
     error instanceof Error ? error.message : String(error ?? 'Unknown error');
 
+  if (
+    errorCode === 'MISSING_GEMINI_API_KEY' ||
+    rawMessage.includes('MISSING_GEMINI_API_KEY')
+  ) {
+    return {
+      message: rawMessage,
+      code: 'MISSING_GEMINI_API_KEY',
+      statusCode: 503,
+    };
+  }
+  if (
+    errorCode === 'AEGIS_BLOCKED' ||
+    errorCode === 'AEGIS_EMERGENCY_STOP' ||
+    errorCode === 'RUN_ABORTED'
+  ) {
+    return {
+      message: rawMessage,
+      code: errorCode,
+      statusCode: status >= 400 && status < 600 ? status : 403,
+    };
+  }
   if (
     rawMessage.includes('PERMISSION_DENIED') ||
     status === 403 ||
@@ -195,13 +218,6 @@ export function formatApiError(error: unknown): {
         'Gemini API quota exhausted (429). Retry shortly or upgrade your key tier in Settings > Secrets.',
       code: 'GEMINI_QUOTA_EXHAUSTED',
       statusCode: 429,
-    };
-  }
-  if (rawMessage.includes('MISSING_GEMINI_API_KEY')) {
-    return {
-      message: rawMessage,
-      code: 'MISSING_GEMINI_API_KEY',
-      statusCode: 503,
     };
   }
   if (status === 503) {

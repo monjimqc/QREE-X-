@@ -1,19 +1,37 @@
 import crypto from 'node:crypto';
 import {ThinkingLevel, Type} from '@google/genai';
+import type {z} from 'zod';
 
+import {
+  CompiledGraphRawSchema,
+  JudgeAuditSchema,
+  SandboxCodegenSchema,
+  TriageResultSchema,
+} from '../shared/qreeSchemas.ts';
 import type {
   CompiledGraphPlan,
   ConfidenceVector,
-  EvidenceClass,
-  ExecutionMode,
   GroundingSource,
+  IdentityContext,
   QreeLiveRunSummary,
   QreeSseEvent,
   QreeStageSnapshot,
-  RiskTier,
   SandboxExecutionResult,
   VerificationReport,
 } from '../shared/qreeTypes.ts';
+import {deriveAdaptiveQualityPolicy} from './core/adaptiveQuality.ts';
+import {
+  aegisPolicy,
+  AEGIS_POLICY_VERSION,
+  maxRiskTier,
+} from './core/aegisPolicy.ts';
+import {sha256Hex} from './core/cryptoUtil.ts';
+import {qreeEventBus} from './core/eventBus.ts';
+import {QreeEvidenceGraph} from './core/evidenceGraph.ts';
+import {createSystemIdentity} from './core/identityCore.ts';
+import {evaluatePipelineRealityGate} from './core/realityGate.ts';
+import {replayStore} from './core/replayStore.ts';
+import {toolRegistry} from './core/toolRegistry.ts';
 import {
   formatApiError,
   generateWithModelFailover,
@@ -22,28 +40,11 @@ import {
   QREE_MODELS,
 } from './geminiClients.ts';
 import {memoryStore} from './memoryStore.ts';
-import {runIsolatedJsSandbox} from './sandboxRunner.ts';
-
-interface TriageResult {
-  executionMode: ExecutionMode;
-  riskTier: RiskTier;
-  evidenceFocus: EvidenceClass;
-  needsWebSearch: boolean;
-  needsCodeSandbox: boolean;
-  hitlRecommended: boolean;
-  hitlReason: string;
-  weights: {
-    reasoning: number;
-    citation: number;
-    longContext: number;
-    costWeight: number;
-    latencyWeight: number;
-  };
-  rationale: string;
-}
+import {runIsolatedJsSandboxAsync} from './sandboxRunner.ts';
 
 interface PendingHitlHandle {
-  resolve: (decision: {approved: boolean; note?: string}) => void;
+  tenantId: string;
+  resolve: (decision: {approved: boolean; note?: string; actorId?: string}) => void;
   timeoutId: ReturnType<typeof setTimeout>;
 }
 
@@ -53,8 +54,26 @@ const HITL_TIMEOUT_MS = 10 * 60 * 1000;
 const runHistory: QreeLiveRunSummary[] = [];
 const pendingHitl = new Map<string, PendingHitlHandle>();
 
-export function listRuns(): QreeLiveRunSummary[] {
-  return [...runHistory];
+export function listRuns(tenantId?: string): QreeLiveRunSummary[] {
+  if (!tenantId) return [...runHistory];
+  return runHistory.filter((r) => (r.tenantId ?? 'default') === tenantId);
+}
+
+export async function listDurableRuns(
+  tenantId?: string,
+  limit = 25
+): Promise<QreeLiveRunSummary[]> {
+  const persisted = await replayStore.listSummaries(tenantId, limit);
+  const byId = new Map<string, QreeLiveRunSummary>();
+  for (const run of persisted) {
+    byId.set(run.runId, run);
+  }
+  for (const run of listRuns(tenantId)) {
+    byId.set(run.runId, run);
+  }
+  return [...byId.values()]
+    .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+    .slice(0, limit);
 }
 
 export function getActiveHitlCount(): number {
@@ -64,8 +83,9 @@ export function getActiveHitlCount(): number {
 export function resolveHitlDecision(
   runId: string,
   approved: boolean,
-  note?: string
-): {found: boolean; message: string} {
+  note?: string,
+  identity?: IdentityContext
+): {found: boolean; message: string; forbidden?: boolean} {
   const handle = pendingHitl.get(runId);
   if (!handle) {
     return {
@@ -73,14 +93,41 @@ export function resolveHitlDecision(
       message: `No pending HITL checkpoint found for run ${runId}.`,
     };
   }
+  if (identity && identity.tenantId !== handle.tenantId && identity.role !== 'admin') {
+    aegisPolicy.recordAudit({
+      identity,
+      action: 'hitl:decision',
+      allowed: false,
+      riskTier: 'HIGH',
+      reason: `Cross-tenant HITL decision blocked for run ${runId}.`,
+      resourceId: runId,
+    });
+    return {
+      found: false,
+      forbidden: true,
+      message: `Access denied for HITL checkpoint on run ${runId}.`,
+    };
+  }
+
   clearTimeout(handle.timeoutId);
   pendingHitl.delete(runId);
-  handle.resolve({approved, note});
+  const actorId = identity?.actorId ?? 'local-xr-operator';
+  if (identity) {
+    aegisPolicy.recordAudit({
+      identity,
+      action: approved ? 'hitl:approve' : 'hitl:reject',
+      allowed: true,
+      riskTier: 'HIGH',
+      reason: note?.trim() || (approved ? 'Approved by operator' : 'Rejected by operator'),
+      resourceId: runId,
+    });
+  }
+  handle.resolve({approved, note, actorId});
   return {
     found: true,
     message: approved
-      ? `HITL approval recorded for ${runId}.`
-      : `HITL rejection recorded for ${runId}.`,
+      ? `HITL approval recorded for ${runId} by ${actorId}.`
+      : `HITL rejection recorded for ${runId} by ${actorId}.`,
   };
 }
 
@@ -101,20 +148,34 @@ function clamp01(value: number): number {
   return Math.max(0, Math.min(1, value));
 }
 
-function parseJsonStrict<T>(raw: string | undefined, context: string): T {
+function parseJsonValidated<T>(
+  raw: string | undefined,
+  schema: z.ZodType<T>,
+  context: string
+): T {
   const trimmed = (raw ?? '').trim();
   if (!trimmed) {
     throw new Error(`Empty structured JSON returned by model during ${context}.`);
   }
+  let parsed: unknown;
   try {
-    return JSON.parse(trimmed) as T;
+    parsed = JSON.parse(trimmed);
   } catch {
     const fenced = trimmed.match(/```json\s*([\s\S]*?)\s*```/i);
-    if (fenced?.[1]) {
-      return JSON.parse(fenced[1]) as T;
+    if (!fenced?.[1]) {
+      throw new Error(`Invalid JSON payload from model during ${context}.`);
     }
-    throw new Error(`Invalid JSON payload from model during ${context}.`);
+    parsed = JSON.parse(fenced[1]);
   }
+  const checked = schema.safeParse(parsed);
+  if (!checked.success) {
+    const detail = checked.error.issues
+      .slice(0, 3)
+      .map((i) => `${i.path.join('.') || 'root'}: ${i.message}`)
+      .join('; ');
+    throw new Error(`Schema validation failed during ${context}: ${detail}`);
+  }
+  return checked.data;
 }
 
 function extractGroundingSources(response: {
@@ -142,61 +203,170 @@ function extractGroundingSources(response: {
   return sources;
 }
 
+function assertNotAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    const err = new Error('Mission aborted because client disconnected or canceled.');
+    (err as Error & {code?: string; statusCode?: number}).code = 'RUN_ABORTED';
+    (err as Error & {code?: string; statusCode?: number}).statusCode = 499;
+    throw err;
+  }
+}
+
 export async function executeQreePipeline(params: {
   goal: string;
   routerBias: number;
   strictHitl: boolean;
+  identity?: IdentityContext;
+  signal?: AbortSignal;
   emit: (event: QreeSseEvent) => void;
 }): Promise<QreeLiveRunSummary> {
   const goal = params.goal.trim();
   const routerBias = clamp01(params.routerBias);
+  const identity = params.identity ?? createSystemIdentity();
   const runId = `QREE-${Date.now().toString(36).toUpperCase()}-${crypto
     .randomBytes(2)
     .toString('hex')
     .toUpperCase()}`;
   const startedAtMs = performance.now();
 
+  const evidenceGraph = new QreeEvidenceGraph(runId, identity.tenantId);
+  const goalNode = evidenceGraph.addNode({
+    id: 'goal',
+    kind: 'GOAL',
+    label: goal.slice(0, 140),
+    content: {goal, routerBias, strictHitl: params.strictHitl},
+    metadata: {tenantId: identity.tenantId, actorId: identity.actorId},
+  });
+
   const run: QreeLiveRunSummary = {
     runId,
+    tenantId: identity.tenantId,
+    actorId: identity.actorId,
     goal,
     status: 'running',
     startedAt: new Date().toISOString(),
     totalLatencyMs: 0,
     totalTokens: 0,
     riskTier: 'LOW',
+    policyVersion: AEGIS_POLICY_VERSION,
     stages: [],
     groundingSources: [],
   };
   recordRunSnapshot(run);
+  replayStore.initRun(run);
+  replayStore.appendEvent({
+    runId,
+    tenantId: identity.tenantId,
+    topic: 'run.started',
+    actor: identity.actorId,
+    summary: `Run initialized with routerBias=${routerBias.toFixed(2)} strictHitl=${params.strictHitl}`,
+    payload: {goal, routerBias, strictHitl: params.strictHitl, role: identity.role},
+  });
+  qreeEventBus.emit({
+    topic: 'run.started',
+    runId,
+    tenantId: identity.tenantId,
+    actor: identity.actorId,
+    payload: {goal, routerBias, strictHitl: params.strictHitl},
+  });
   params.emit({type: 'run_started', run});
 
-  getGeminiClient();
-  const useHighReasoning = routerBias >= 0.55;
-  const workerModel =
-    routerBias <= 0.3 ? QREE_MODELS.FAST_ROUTER : QREE_MODELS.REASONING_CORE;
-  const thinkingLevel =
-    routerBias >= 0.8 ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM;
-
-  const pushStage = (stage: QreeStageSnapshot) => {
+  const pushStage = (stage: QreeStageSnapshot, checkpointId?: string) => {
     run.stages.push(stage);
     run.totalLatencyMs = Math.round(performance.now() - startedAtMs);
+    run.evidenceGraphSummary = evidenceGraph.toSummary();
     recordRunSnapshot(run);
+    replayStore.appendEvent({
+      runId,
+      tenantId: identity.tenantId,
+      topic: `stage.${stage.stageNumber}.completed`,
+      stageNumber: stage.stageNumber,
+      actor: stage.router.selectedModel,
+      summary: stage.summary,
+      checkpointId,
+      payload: {
+        title: stage.title,
+        riskTier: stage.riskTier,
+        evidenceClass: stage.evidenceClass,
+        tokensUsed: stage.router.tokensUsed ?? 0,
+        latencyMs: stage.router.latencyMs ?? 0,
+      },
+    });
+    qreeEventBus.emit({
+      topic: 'run.stage',
+      runId,
+      tenantId: identity.tenantId,
+      actor: stage.router.selectedModel,
+      payload: {stageNumber: stage.stageNumber, title: stage.title, riskTier: stage.riskTier},
+    });
     params.emit({type: 'stage', run, stage});
   };
 
   try {
     // =========================================================================
+    // STAGE 0 (Pre-Flight): L8 AEGIS Policy Gate & Adaptive Quality Check
+    // =========================================================================
+    const preflightDecision = aegisPolicy.authorize({
+      identity,
+      action: 'run:execute',
+      requiredCapability: 'run:execute',
+      riskTier: 'LOW',
+      resourceId: runId,
+      untrustedInput: goal,
+      blockOnEmergencyStop: true,
+    });
+    const policyNode = evidenceGraph.addNode({
+      id: 'policy-preflight',
+      kind: 'POLICY_DECISION',
+      label: `AEGIS preflight (${preflightDecision.allowed ? 'ALLOW' : 'DENY'})`,
+      content: preflightDecision,
+      metadata: {
+        allowed: preflightDecision.allowed,
+        riskTier: preflightDecision.riskTier,
+        policyVersion: preflightDecision.policyVersion,
+      },
+    });
+    evidenceGraph.addEdge(goalNode.id, policyNode.id, 'GATED_BY');
+
+    if (!preflightDecision.allowed) {
+      const err = new Error(preflightDecision.reason);
+      (err as Error & {code?: string; statusCode?: number}).code =
+        aegisPolicy.isEmergencyStopActive()
+          ? 'AEGIS_EMERGENCY_STOP'
+          : 'AEGIS_BLOCKED';
+      (err as Error & {code?: string; statusCode?: number}).statusCode =
+        aegisPolicy.isEmergencyStopActive() ? 503 : 403;
+      throw err;
+    }
+
+    const recentFailureCount = await memoryStore.count({
+      tenantId: identity.tenantId,
+      kind: 'FAILURE',
+    });
+    const qualityPolicy = deriveAdaptiveQualityPolicy({recentFailureCount});
+
+    assertNotAborted(params.signal);
+    getGeminiClient();
+
+    const useHighReasoning = routerBias >= 0.55;
+    const workerModel =
+      routerBias <= 0.3 ? QREE_MODELS.FAST_ROUTER : QREE_MODELS.REASONING_CORE;
+    const thinkingLevel =
+      routerBias >= 0.8 ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM;
+
+    // =========================================================================
     // STAGE 1: Meta-Orchestrator, Vector Memory Recall & Cost/Risk Triage
     // =========================================================================
     const s1Start = performance.now();
     const [{recalled, queryEmbeddingDim}, triageCall] = await Promise.all([
-      memoryStore.recall(goal, 4),
+      memoryStore.recall(goal, 4, {tenantId: identity.tenantId}),
       generateWithModelFailover({
         primaryModel: QREE_MODELS.FAST_ROUTER,
         fallbackModel: QREE_MODELS.REASONING_CORE,
         contents:
           `Analyze this user goal for the QREE-X Agent Operating Fabric and decide routing, risk, and required capabilities.\n` +
           `Router Policy Bias (0=min cost/latency, 1=max reasoning/citation): ${routerBias.toFixed(2)}\n` +
+          `AEGIS Pre-Flight Injection Signals: ${JSON.stringify(preflightDecision.injectionSignals)}\n` +
           `Goal: ${JSON.stringify(goal)}`,
         config: {
           systemInstruction:
@@ -262,25 +432,49 @@ export async function executeQreePipeline(params: {
       }),
     ]);
 
+    assertNotAborted(params.signal);
     const triageResp = triageCall.response;
-    const triage = parseJsonStrict<TriageResult>(triageResp.text, 'Stage 1 Triage');
+    const triage = parseJsonValidated(
+      triageResp.text,
+      TriageResultSchema,
+      'Stage 1 Triage'
+    );
+    // Deterministic AEGIS risk floor: LLM triage can raise risk, never downgrade AEGIS findings.
+    const effectiveRiskTier = maxRiskTier(
+      triage.riskTier,
+      preflightDecision.riskTier
+    );
     const s1Tokens = triageResp.usageMetadata?.totalTokenCount ?? 0;
     run.totalTokens += s1Tokens;
-    run.riskTier = triage.riskTier;
+    run.riskTier = effectiveRiskTier;
     const s1Ms = Math.round(performance.now() - s1Start);
+
+    const triageNode = evidenceGraph.addNode({
+      id: 'triage-decision',
+      kind: 'DECISION',
+      label: `Triage: ${triage.executionMode} / Risk=${effectiveRiskTier}`,
+      content: {triage, effectiveRiskTier, qualityPolicy},
+      metadata: {
+        model: triageCall.modelUsed,
+        needsWebSearch: triage.needsWebSearch,
+        needsCodeSandbox: triage.needsCodeSandbox,
+        qualityPolicy: qualityPolicy.policyLevel,
+      },
+    });
+    evidenceGraph.addEdge(goalNode.id, triageNode.id, 'DECOMPOSES_TO');
 
     const failureRecalls = recalled.filter((m) => m.kind === 'FAILURE');
     const stage1: QreeStageSnapshot = {
       id: `${runId}-s1`,
       stageNumber: 1,
       title: 'Meta-Orchestrator, Vector Recall & Risk Triage',
-      summary: `Embedded goal (${queryEmbeddingDim}D via ${QREE_MODELS.EMBEDDING}), recalled ${recalled.length} semantic memories, and classified Risk=${triage.riskTier}, Mode=${triage.executionMode}.`,
+      summary: `Embedded goal (${queryEmbeddingDim}D via ${QREE_MODELS.EMBEDDING}), recalled ${recalled.length} tenant memories, Risk=${effectiveRiskTier}, Mode=${triage.executionMode}, QualityPolicy=${qualityPolicy.policyLevel}.`,
       activeNodes: ['qree-core', 'memory-fabric', 'model-fabric'],
       activeConduits: ['core-memory', 'core-model'],
       focusNodeId: 'qree-core',
       executionMode: triage.executionMode,
       evidenceClass: triage.evidenceFocus,
-      riskTier: triage.riskTier,
+      riskTier: effectiveRiskTier,
       humanApprovalRequired: params.strictHitl || triage.hitlRecommended,
       router: {
         selectedProvider: 'Google GenAI',
@@ -298,6 +492,9 @@ export async function executeQreePipeline(params: {
         reproducibility: 0.96,
       },
       traceLog: [
+        `IDENTITY tenant=${identity.tenantId} actor=${identity.actorId} role=${identity.role}`,
+        `AEGIS ${AEGIS_POLICY_VERSION} risk=${effectiveRiskTier} signals=${preflightDecision.injectionSignals.length}`,
+        `QUALITY AdaptivePolicy=${qualityPolicy.policyLevel} recentFailures=${recentFailureCount}`,
         `EVENT TaskCreated [${runId}] model=${triageCall.modelUsed} latency=${s1Ms}ms tokens=${s1Tokens}`,
         ...(triageCall.failoverNote ? [`FAILOVER ${triageCall.failoverNote}`] : []),
         `MEMORY Embed(${QREE_MODELS.EMBEDDING}) dim=${queryEmbeddingDim} hits=${recalled.length} failures=${failureRecalls.length}`,
@@ -307,7 +504,7 @@ export async function executeQreePipeline(params: {
       ],
       memoryWrites: ['WorkingMemory: triage_contract'],
     };
-    pushStage(stage1);
+    pushStage(stage1, `ckpt_${runId.toLowerCase()}_triaged`);
 
     // =========================================================================
     // STAGE 2: Real Goal-to-Graph Agent Compiler
@@ -316,10 +513,7 @@ export async function executeQreePipeline(params: {
     const memoryContextText =
       recalled.length > 0
         ? recalled
-            .map(
-              (m) =>
-                `- [${m.kind} sim=${m.similarity ?? 0}] ${m.summary}`
-            )
+            .map((m) => `- [${m.kind} sim=${m.similarity ?? 0}] ${m.summary}`)
             .join('\n')
         : 'None stored yet.';
 
@@ -329,7 +523,7 @@ export async function executeQreePipeline(params: {
       contents:
         `Compile this goal into an executable QREE Agent Graph.\n` +
         `Goal: ${JSON.stringify(goal)}\n` +
-        `Triage: ${JSON.stringify(triage)}\n` +
+        `Triage: ${JSON.stringify({...triage, riskTier: effectiveRiskTier})}\n` +
         `Recalled Semantic/Failure Memory:\n${memoryContextText}`,
       config: {
         systemInstruction:
@@ -369,12 +563,14 @@ export async function executeQreePipeline(params: {
         },
       },
     });
+    assertNotAborted(params.signal);
     const compilerResp = compilerCall.response;
 
-    const rawGraph = parseJsonStrict<{
-      nodes: CompiledGraphPlan['nodes'];
-      edges: [string, string][];
-    }>(compilerResp.text, 'Stage 2 Compiler');
+    const rawGraph = parseJsonValidated(
+      compilerResp.text,
+      CompiledGraphRawSchema,
+      'Stage 2 Compiler'
+    );
     const checkpointId = `ckpt_${runId.toLowerCase()}_compiled`;
     const compiledGraph: CompiledGraphPlan = {
       nodes: rawGraph.nodes.slice(0, 5),
@@ -384,6 +580,19 @@ export async function executeQreePipeline(params: {
     const s2Tokens = compilerResp.usageMetadata?.totalTokenCount ?? 0;
     run.totalTokens += s2Tokens;
     const s2Ms = Math.round(performance.now() - s2Start);
+
+    const graphNode = evidenceGraph.addNode({
+      id: 'compiled-dag',
+      kind: 'DECISION',
+      label: `Compiled ${compiledGraph.nodes.length}-node DAG`,
+      content: compiledGraph,
+      metadata: {
+        checkpointId,
+        nodes: compiledGraph.nodes.length,
+        edges: compiledGraph.edges.length,
+      },
+    });
+    evidenceGraph.addEdge(triageNode.id, graphNode.id, 'DECOMPOSES_TO');
 
     const stage2: QreeStageSnapshot = {
       id: `${runId}-s2`,
@@ -395,7 +604,7 @@ export async function executeQreePipeline(params: {
       focusNodeId: 'orchestration-engine',
       executionMode: 'Workflow',
       evidenceClass: triage.evidenceFocus,
-      riskTier: triage.riskTier,
+      riskTier: effectiveRiskTier,
       humanApprovalRequired: params.strictHitl || triage.hitlRecommended,
       router: {
         selectedProvider: 'Google GenAI',
@@ -425,10 +634,10 @@ export async function executeQreePipeline(params: {
       ],
       memoryWrites: [`ProceduralMemory: ${checkpointId}`],
     };
-    pushStage(stage2);
+    pushStage(stage2, checkpointId);
 
     // =========================================================================
-    // STAGE 3: Heterogeneous Execution (Live Search Grounding + VM Sandbox)
+    // STAGE 3: Heterogeneous Execution (Capability-Gated Search + Hardened Sandbox)
     // =========================================================================
     const s3Start = performance.now();
     const activeWorkerNodes = Array.from(
@@ -439,112 +648,167 @@ export async function executeQreePipeline(params: {
     if (activeWorkerNodes.includes('coding-agents')) workerConduits.push('orch-coding');
     if (activeWorkerNodes.includes('analysis-agents')) workerConduits.push('orch-analysis');
 
-    // Run live grounded research + synthesis in parallel with sandbox verification when requested
     const urlMatches = goal.match(/https?:\/\/[^\s"'<>]+/g) ?? [];
-    const workerTools: Array<{googleSearch?: Record<string, never>; urlContext?: Record<string, never>}> = [];
+    const workerTools: Array<{
+      googleSearch?: Record<string, never>;
+      urlContext?: Record<string, never>;
+    }> = [];
+    const stage3Trace: string[] = [];
+
     if (triage.needsWebSearch) {
-      workerTools.push({googleSearch: {}});
+      const auth = toolRegistry.authorizeInvocation({
+        toolId: 'google_search',
+        identity,
+        runId,
+      });
+      if (auth.decision.allowed) {
+        workerTools.push({googleSearch: {}});
+      } else {
+        stage3Trace.push(`AEGIS_TOOL_DENIED google_search: ${auth.decision.reason}`);
+      }
     }
     if (urlMatches.length > 0) {
-      workerTools.push({urlContext: {}});
+      const auth = toolRegistry.authorizeInvocation({
+        toolId: 'url_context',
+        identity,
+        runId,
+      });
+      if (auth.decision.allowed) {
+        workerTools.push({urlContext: {}});
+      } else {
+        stage3Trace.push(`AEGIS_TOOL_DENIED url_context: ${auth.decision.reason}`);
+      }
     }
 
-    const sandboxOutcome = triage.needsCodeSandbox
-      ? await (async (): Promise<{
-          sandbox: SandboxExecutionResult;
-          tokens: number;
-          failoverNote?: string;
-        }> => {
-          let sbTokens = 0;
-          const sandboxPrimary = useHighReasoning
-            ? QREE_MODELS.REASONING_CORE
-            : QREE_MODELS.FAST_ROUTER;
-          const codeCall = await generateWithModelFailover({
-            primaryModel: sandboxPrimary,
-            fallbackModel:
-              sandboxPrimary === QREE_MODELS.REASONING_CORE
-                ? QREE_MODELS.FAST_ROUTER
-                : QREE_MODELS.REASONING_CORE,
+    let sandboxOutcome: {
+      sandbox: SandboxExecutionResult;
+      tokens: number;
+      failoverNote?: string;
+    } | null = null;
+
+    if (triage.needsCodeSandbox) {
+      const sbAuth = toolRegistry.authorizeInvocation({
+        toolId: 'vm_sandbox',
+        identity,
+        runId,
+      });
+      if (!sbAuth.decision.allowed) {
+        stage3Trace.push(`AEGIS_TOOL_DENIED vm_sandbox: ${sbAuth.decision.reason}`);
+      } else {
+        let sbTokens = 0;
+        const sandboxPrimary = useHighReasoning
+          ? QREE_MODELS.REASONING_CORE
+          : QREE_MODELS.FAST_ROUTER;
+        const codeCall = await generateWithModelFailover({
+          primaryModel: sandboxPrimary,
+          fallbackModel:
+            sandboxPrimary === QREE_MODELS.REASONING_CORE
+              ? QREE_MODELS.FAST_ROUTER
+              : QREE_MODELS.REASONING_CORE,
+          contents:
+            `Write self-contained deterministic JavaScript code to compute, verify, or test the quantitative/algorithmic core of this goal:\n${goal}\n\n` +
+            `Rules:\n` +
+            `- NO require(), NO import(), NO process, NO fs, NO fetch, NO timers, NO eval/Function.\n` +
+            `- Log key checks via console.log(...) and assign final structured JSON object to \`const result = { ... };\`.`,
+          config: {
+            systemInstruction:
+              'Return valid JSON with fields { code, purpose }. The JS code will execute inside an isolated Node --permission process with zero fs/network/env access.',
+            ...(sandboxPrimary === QREE_MODELS.REASONING_CORE
+              ? {thinkingConfig: {thinkingLevel: ThinkingLevel.LOW}}
+              : {}),
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              required: ['code', 'purpose'],
+              properties: {
+                code: {type: Type.STRING},
+                purpose: {type: Type.STRING},
+              },
+            },
+          },
+        });
+        assertNotAborted(params.signal);
+        sbTokens += codeCall.response.usageMetadata?.totalTokenCount ?? 0;
+        const generated = parseJsonValidated(
+          codeCall.response.text,
+          SandboxCodegenSchema,
+          'Stage 3 Sandbox Codegen'
+        );
+
+        let sandboxRes = await runIsolatedJsSandboxAsync(generated.code);
+        if (!sandboxRes.exitOk && sandboxRes.error) {
+          await memoryStore.record({
+            kind: 'FAILURE',
+            runId,
+            tenantId: identity.tenantId,
+            summary: `Sandbox error on goal "${goal.slice(0, 60)}": ${sandboxRes.error}`,
+            tags: ['sandbox', 'runtime-error'],
+            source: 'tool:vm_sandbox',
+          });
+          const repairCall = await generateWithModelFailover({
+            primaryModel: codeCall.modelUsed,
+            fallbackModel: QREE_MODELS.FAST_ROUTER,
             contents:
-              `Write self-contained deterministic JavaScript code to compute, verify, or test the quantitative/algorithmic core of this goal:\n${goal}\n\n` +
-              `Rules:\n` +
-              `- NO require(), NO import(), NO process, NO fs, NO fetch, NO timers.\n` +
-              `- Log key checks via console.log(...) and assign final structured JSON object to \`const result = { ... };\`.`,
+              `The JavaScript sandbox script failed with error: ${sandboxRes.error}\n` +
+              `Original code:\n${generated.code}\n` +
+              `Fix the bug without using any forbidden APIs (no require/process/fetch/timers/eval/Function) and assign \`const result = { ... };\`.`,
             config: {
-              systemInstruction:
-                'Return valid JSON with fields { code, purpose }. The JS code will execute inside a strict Node vm.Script sandbox with only Math, JSON, Date, Array, Object, Map, Set, and console.log.',
-              ...(sandboxPrimary === QREE_MODELS.REASONING_CORE
+              ...(codeCall.modelUsed === QREE_MODELS.REASONING_CORE
                 ? {thinkingConfig: {thinkingLevel: ThinkingLevel.LOW}}
                 : {}),
               responseMimeType: 'application/json',
               responseSchema: {
                 type: Type.OBJECT,
-                required: ['code', 'purpose'],
+                required: ['code'],
                 properties: {
                   code: {type: Type.STRING},
-                  purpose: {type: Type.STRING},
                 },
               },
             },
           });
-          sbTokens += codeCall.response.usageMetadata?.totalTokenCount ?? 0;
-          const generated = parseJsonStrict<{code: string; purpose: string}>(
-            codeCall.response.text,
-            'Stage 3 Sandbox Codegen'
+          assertNotAborted(params.signal);
+          sbTokens += repairCall.response.usageMetadata?.totalTokenCount ?? 0;
+          const repaired = parseJsonValidated(
+            repairCall.response.text,
+            SandboxCodegenSchema,
+            'Stage 3 Sandbox Repair'
           );
-
-          let sandboxRes = runIsolatedJsSandbox(generated.code);
-          // Real Self-Healing Cycle if sandbox throws a runtime error!
-          if (!sandboxRes.exitOk && sandboxRes.error) {
-            await memoryStore.record({
-              kind: 'FAILURE',
-              runId,
-              summary: `Sandbox error on goal "${goal.slice(0, 60)}": ${sandboxRes.error}`,
-              tags: ['sandbox', 'runtime-error'],
-            });
-            const repairCall = await generateWithModelFailover({
-              primaryModel: codeCall.modelUsed,
-              fallbackModel: QREE_MODELS.FAST_ROUTER,
-              contents:
-                `The JavaScript sandbox script failed with error: ${sandboxRes.error}\n` +
-                `Original code:\n${generated.code}\n` +
-                `Fix the bug without using any forbidden APIs (no require/process/fetch/timers) and assign \`const result = { ... };\`.`,
-              config: {
-                ...(codeCall.modelUsed === QREE_MODELS.REASONING_CORE
-                  ? {thinkingConfig: {thinkingLevel: ThinkingLevel.LOW}}
-                  : {}),
-                responseMimeType: 'application/json',
-                responseSchema: {
-                  type: Type.OBJECT,
-                  required: ['code'],
-                  properties: {
-                    code: {type: Type.STRING},
-                  },
-                },
-              },
-            });
-            sbTokens += repairCall.response.usageMetadata?.totalTokenCount ?? 0;
-            const repaired = parseJsonStrict<{code: string}>(
-              repairCall.response.text,
-              'Stage 3 Sandbox Repair'
-            );
-            sandboxRes = runIsolatedJsSandbox(repaired.code);
-            if (sandboxRes.exitOk) {
-              sandboxRes.repairedAfterFailure = true;
-            }
+          sandboxRes = await runIsolatedJsSandboxAsync(repaired.code);
+          if (sandboxRes.exitOk) {
+            sandboxRes.repairedAfterFailure = true;
           }
-          return {
-            sandbox: sandboxRes,
-            tokens: sbTokens,
-            failoverNote: codeCall.failoverNote,
-          };
-        })()
-      : null;
+        }
+        sandboxOutcome = {
+          sandbox: sandboxRes,
+          tokens: sbTokens,
+          failoverNote: codeCall.failoverNote,
+        };
+        const sbNode = evidenceGraph.addNode({
+          id: 'tool-vm-sandbox',
+          kind: 'TOOL_EXECUTION',
+          label: `vm_sandbox (${sandboxRes.exitOk ? 'PASS' : 'FAIL'}, ${sandboxRes.durationMs}ms)`,
+          content: {
+            exitOk: sandboxRes.exitOk,
+            artifactHash: sandboxRes.artifactHash,
+            resultJson: sandboxRes.resultJson,
+            error: sandboxRes.error ?? null,
+          },
+          epistemicClass: sandboxRes.exitOk ? 'VERIFIED_CODE' : undefined,
+          metadata: {
+            exitOk: sandboxRes.exitOk,
+            durationMs: sandboxRes.durationMs,
+            repairedAfterFailure: sandboxRes.repairedAfterFailure,
+          },
+        });
+        evidenceGraph.addEdge(graphNode.id, sbNode.id, 'EXECUTED_BY');
+      }
+    }
 
     const sandboxContextBlock = sandboxOutcome
-      ? `\n\nVERIFIED NODE:VM SANDBOX EXECUTION (Already executed by QREE-X Kernel):\n` +
+      ? `\n\nVERIFIED ISOLATED SANDBOX EXECUTION (Already executed by QREE-X Kernel):\n` +
         `- exitOk: ${sandboxOutcome.sandbox.exitOk}\n` +
         `- durationMs: ${sandboxOutcome.sandbox.durationMs}\n` +
+        `- artifactHash: ${sandboxOutcome.sandbox.artifactHash ?? 'none'}\n` +
         `- repairedAfterFailure: ${sandboxOutcome.sandbox.repairedAfterFailure}\n` +
         `- stdout: ${sandboxOutcome.sandbox.stdout || '(none)'}\n` +
         `- resultJson: ${sandboxOutcome.sandbox.resultJson || '(none)'}\n` +
@@ -578,9 +842,11 @@ export async function executeQreePipeline(params: {
       },
     });
 
+    assertNotAborted(params.signal);
     const workerResp = workerCall.response;
     const actualWorkerModel = workerCall.modelUsed;
     const workerText = (workerResp.text ?? '').trim();
+    const deliverableSha256 = sha256Hex(workerText);
     const groundingSources = extractGroundingSources(
       workerResp as Parameters<typeof extractGroundingSources>[0]
     );
@@ -594,13 +860,27 @@ export async function executeQreePipeline(params: {
     }
     const s3Ms = Math.round(performance.now() - s3Start);
 
-    const stage3Trace: string[] = [
+    const sourceNodeIds: string[] = [];
+    for (let i = 0; i < groundingSources.length; i++) {
+      const src = groundingSources[i];
+      const sNode = evidenceGraph.addNode({
+        id: `source-${i + 1}`,
+        kind: 'SOURCE',
+        label: src.title.slice(0, 120),
+        content: src,
+        metadata: {uri: src.uri},
+      });
+      evidenceGraph.addEdge(graphNode.id, sNode.id, 'SUPPORTED_BY');
+      sourceNodeIds.push(sNode.id);
+    }
+
+    stage3Trace.unshift(
       `WORKER Model=${actualWorkerModel} (${
         actualWorkerModel === QREE_MODELS.REASONING_CORE
           ? `thinking=${thinkingLevel}`
           : 'fast'
-      }) latency=${s3Ms}ms tokens=${workerTokens}`,
-    ];
+      }) latency=${s3Ms}ms tokens=${workerTokens}`
+    );
     if (workerCall.failoverNote) {
       stage3Trace.push(`FAILOVER ${workerCall.failoverNote}`);
     }
@@ -614,7 +894,7 @@ export async function executeQreePipeline(params: {
     }
     if (sandboxOutcome) {
       stage3Trace.push(
-        `SANDBOX node:vm exitOk=${sandboxOutcome.sandbox.exitOk} duration=${sandboxOutcome.sandbox.durationMs}ms${
+        `SANDBOX isolated-child exitOk=${sandboxOutcome.sandbox.exitOk} duration=${sandboxOutcome.sandbox.durationMs}ms hash=${sandboxOutcome.sandbox.artifactHash?.slice(0, 12) ?? 'n/a'}${
           sandboxOutcome.sandbox.repairedAfterFailure ? ' [SELF-HEALED]' : ''
         }`
       );
@@ -628,7 +908,7 @@ export async function executeQreePipeline(params: {
         groundingSources.length ? ` with ${groundingSources.length} live Google Search sources` : ''
       }${
         sandboxOutcome
-          ? ` + isolated node:vm (${sandboxOutcome.sandbox.exitOk ? 'PASS' : 'FAIL'} in ${sandboxOutcome.sandbox.durationMs}ms)`
+          ? ` + isolated sandbox (${sandboxOutcome.sandbox.exitOk ? 'PASS' : 'FAIL'} in ${sandboxOutcome.sandbox.durationMs}ms)`
           : ''
       }.`,
       activeNodes: activeWorkerNodes,
@@ -638,7 +918,7 @@ export async function executeQreePipeline(params: {
       evidenceClass: sandboxOutcome?.sandbox.exitOk
         ? 'VERIFIED_CODE'
         : triage.evidenceFocus,
-      riskTier: triage.riskTier,
+      riskTier: effectiveRiskTier,
       humanApprovalRequired: params.strictHitl || triage.hitlRecommended,
       router: {
         selectedProvider: 'Google GenAI',
@@ -668,13 +948,12 @@ export async function executeQreePipeline(params: {
         ? [`EvidenceMemory: ${groundingSources.length} grounded URLs`]
         : ['WorkingMemory: worker_draft'],
     };
-    pushStage(stage3);
+    pushStage(stage3, `ckpt_${runId.toLowerCase()}_executed`);
 
     // =========================================================================
-    // STAGE 4: Independent Verification Swarm & Contradiction Engine (Creator != Judge)
+    // STAGE 4: Independent Verification Swarm, Evidence Graph & Reality Gate
     // =========================================================================
     const s4Start = performance.now();
-    // Use cross-provider OpenAI judge if configured, otherwise independent Gemini critic model
     const openai = getOptionalOpenAIClient();
     let judgeModel =
       openai !== null
@@ -692,20 +971,7 @@ export async function executeQreePipeline(params: {
       `Worker Draft:\n${workerText.slice(0, 6000)}\n\n` +
       `Score strictly 0.0-1.0 for evidenceScore, reasoningScore, freshnessScore, reproducibilityScore. List any contradictions, adversary counterexamples, and classify 3-5 core claims as FACT, TRADITION, HYPOTHESIS, or VERIFIED_CODE.`;
 
-    let auditPayload: {
-      verdict: 'VERIFIED' | 'CONFLICT_DETECTED' | 'NEEDS_EVIDENCE';
-      evidenceScore: number;
-      reasoningScore: number;
-      freshnessScore: number;
-      reproducibilityScore: number;
-      contradictions: string[];
-      adversaryChallenges: string[];
-      claims: Array<{
-        text: string;
-        classification: EvidenceClass;
-        citation?: string;
-      }>;
-    };
+    let auditPayload;
     let s4Tokens = 0;
 
     if (openai) {
@@ -722,8 +988,9 @@ export async function executeQreePipeline(params: {
         ],
       });
       s4Tokens = completion.usage?.total_tokens ?? 0;
-      auditPayload = parseJsonStrict(
+      auditPayload = parseJsonValidated(
         completion.choices[0]?.message?.content ?? undefined,
+        JudgeAuditSchema,
         'Stage 4 Cross-Provider Judge'
       );
     } else {
@@ -789,21 +1056,23 @@ export async function executeQreePipeline(params: {
       });
       judgeModel = `${judgeCall.modelUsed} (Independent Critic)`;
       s4Tokens = judgeCall.response.usageMetadata?.totalTokenCount ?? 0;
-      auditPayload = parseJsonStrict(
+      auditPayload = parseJsonValidated(
         judgeCall.response.text,
+        JudgeAuditSchema,
         'Stage 4 Gemini Critic'
       );
     }
 
+    assertNotAborted(params.signal);
     run.totalTokens += s4Tokens;
     const s4Ms = Math.round(performance.now() - s4Start);
 
     const verificationReport: VerificationReport = {
       verdict: auditPayload.verdict,
       judgeModel,
-      contradictions: auditPayload.contradictions ?? [],
-      adversaryChallenges: auditPayload.adversaryChallenges ?? [],
-      claims: auditPayload.claims ?? [],
+      contradictions: auditPayload.contradictions,
+      adversaryChallenges: auditPayload.adversaryChallenges,
+      claims: auditPayload.claims,
     };
     run.verificationReport = verificationReport;
 
@@ -821,6 +1090,50 @@ export async function executeQreePipeline(params: {
       ),
     };
 
+    const verifyNode = evidenceGraph.addNode({
+      id: 'verification-audit',
+      kind: 'VERIFICATION',
+      label: `Critic ${verificationReport.verdict} (${judgeModel})`,
+      content: verificationReport,
+      confidence: confidence.overall,
+      metadata: {
+        verdict: verificationReport.verdict,
+        contradictions: verificationReport.contradictions.length,
+      },
+    });
+    evidenceGraph.addEdge(graphNode.id, verifyNode.id, 'AUDITED_BY');
+
+    for (let i = 0; i < verificationReport.claims.length; i++) {
+      const claim = verificationReport.claims[i];
+      const cNode = evidenceGraph.addNode({
+        id: `claim-${i + 1}`,
+        kind: 'CLAIM',
+        label: claim.text.slice(0, 120),
+        content: claim,
+        epistemicClass: claim.classification,
+      });
+      evidenceGraph.addEdge(cNode.id, verifyNode.id, 'AUDITED_BY');
+      if (sourceNodeIds.length > 0 && claim.classification === 'FACT') {
+        evidenceGraph.addEdge(cNode.id, sourceNodeIds[0], 'SUPPORTED_BY');
+      }
+      if (sandboxOutcome && claim.classification === 'VERIFIED_CODE') {
+        evidenceGraph.addEdge(cNode.id, 'tool-vm-sandbox', 'SUPPORTED_BY');
+      }
+    }
+
+    const preSealGraphSnap = evidenceGraph.toSnapshot();
+    const realityGate = evaluatePipelineRealityGate({
+      workerModel: actualWorkerModel,
+      needsWebSearch: triage.needsWebSearch,
+      needsCodeSandbox: triage.needsCodeSandbox,
+      groundingSources,
+      sandboxExecution: sandboxOutcome?.sandbox,
+      verificationReport,
+      deliverableSha256,
+      evidenceGraphSha256: preSealGraphSnap.graphSha256,
+    });
+    run.realityGate = realityGate;
+
     const verifyConduits: string[] = [];
     if (activeWorkerNodes.includes('research-agents')) verifyConduits.push('research-verify');
     if (activeWorkerNodes.includes('coding-agents')) verifyConduits.push('coding-verify');
@@ -830,28 +1143,36 @@ export async function executeQreePipeline(params: {
       await memoryStore.record({
         kind: 'FAILURE',
         runId,
+        tenantId: identity.tenantId,
         summary: `Conflict detected on "${goal.slice(0, 55)}": ${verificationReport.contradictions[0] ?? 'verify evidence'}`,
         tags: ['contradiction', 'verification'],
+        source: judgeModel,
       });
     }
+
+    const needsHitl =
+      params.strictHitl ||
+      effectiveRiskTier === 'HIGH' ||
+      effectiveRiskTier === 'CRITICAL' ||
+      (qualityPolicy.requireHitlOnMedium && effectiveRiskTier === 'MEDIUM') ||
+      verificationReport.verdict === 'CONFLICT_DETECTED' ||
+      realityGate.status === 'FAILED_VERIFICATION';
 
     const stage4: QreeStageSnapshot = {
       id: `${runId}-s4`,
       stageNumber: 4,
-      title: 'Verification Swarm & Adversarial Audit',
-      summary: `Independent judge (${judgeModel}) returned ${verificationReport.verdict} (${Math.round(confidence.overall * 100)}% composite confidence, ${verificationReport.contradictions.length} conflicts).`,
-      activeNodes: ['verification-swarm', ...activeWorkerNodes.filter((n) => n !== 'tool-fabric')],
+      title: 'Verification Swarm, Evidence Graph & Reality Gate',
+      summary: `Critic (${judgeModel}) returned ${verificationReport.verdict} | Reality Gate=${realityGate.status} (${Math.round(confidence.overall * 100)}% confidence, ${verificationReport.contradictions.length} conflicts).`,
+      activeNodes: [
+        'verification-swarm',
+        ...activeWorkerNodes.filter((n) => n !== 'tool-fabric'),
+      ],
       activeConduits: verifyConduits,
       focusNodeId: 'verification-swarm',
       executionMode: 'Verification Swarm',
       evidenceClass: sandboxOutcome?.sandbox.exitOk ? 'VERIFIED_CODE' : 'FACT',
-      riskTier: triage.riskTier,
-      humanApprovalRequired:
-        params.strictHitl ||
-        triage.hitlRecommended ||
-        triage.riskTier === 'HIGH' ||
-        triage.riskTier === 'CRITICAL' ||
-        verificationReport.verdict === 'CONFLICT_DETECTED',
+      riskTier: effectiveRiskTier,
+      humanApprovalRequired: needsHitl,
       router: {
         selectedProvider: openai ? 'OpenAI Cross-Vendor' : 'Google GenAI Critic',
         selectedModel: judgeModel,
@@ -862,70 +1183,130 @@ export async function executeQreePipeline(params: {
       },
       confidence,
       verificationReport,
+      realityGate,
       traceLog: [
         `JUDGE Model=${judgeModel} verdict=${verificationReport.verdict} (${s4Ms}ms, ${s4Tokens} tok)`,
+        `REALITY_GATE status=${realityGate.status} checks=${realityGate.requiredPassed}/${realityGate.requiredTotal}`,
+        `EVIDENCE_GRAPH nodes=${preSealGraphSnap.nodes.length} edges=${preSealGraphSnap.edges.length} sha256=${preSealGraphSnap.graphSha256.slice(0, 12)}`,
         `ADVERSARY Challenges=${verificationReport.adversaryChallenges.length} Contradictions=${verificationReport.contradictions.length}`,
         `CLAIMS Tagged=${verificationReport.claims.length} (FACT/TRADITION/HYPOTHESIS/VERIFIED_CODE)`,
       ],
-      memoryWrites: ['ProvenanceMemory: claim_verification_graph'],
+      memoryWrites: ['EvidenceGraph: claim_verification_graph'],
     };
-    pushStage(stage4);
+    pushStage(stage4, `ckpt_${runId.toLowerCase()}_verified`);
 
     // =========================================================================
     // STAGE 5: Zero-Trust Policy Gate, Real HITL Pause/Resume & Provenance Release
     // =========================================================================
-    const needsHitl =
-      params.strictHitl ||
-      triage.riskTier === 'HIGH' ||
-      triage.riskTier === 'CRITICAL' ||
-      verificationReport.verdict === 'CONFLICT_DETECTED';
-
     let hitlApproved = true;
     let hitlNote = 'Auto-approved (LOW/MEDIUM clean policy pass)';
 
     if (needsHitl) {
       const reason =
-        triage.riskTier === 'HIGH' || triage.riskTier === 'CRITICAL'
-          ? `Policy Gate blocked auto-release: Risk=${triage.riskTier} (${triage.hitlReason})`
+        effectiveRiskTier === 'HIGH' || effectiveRiskTier === 'CRITICAL'
+          ? `Policy Gate blocked auto-release: Risk=${effectiveRiskTier} (${triage.hitlReason || preflightDecision.reason})`
           : verificationReport.verdict === 'CONFLICT_DETECTED'
             ? `Verification Swarm flagged ${verificationReport.verdict}: human review required.`
-            : 'Strict HITL Governance Toggle is active.';
+            : realityGate.status === 'FAILED_VERIFICATION'
+              ? `Reality Gate blocked release (${realityGate.status}): ${realityGate.blockingReasons[0] ?? 'verify evidence'}`
+              : qualityPolicy.requireHitlOnMedium && effectiveRiskTier === 'MEDIUM'
+                ? `Adaptive Quality Policy (${qualityPolicy.policyLevel}) requires HITL on MEDIUM risk.`
+                : 'Strict HITL Governance Toggle is active.';
       run.status = 'awaiting_hitl';
       run.hitlReason = reason;
       run.finalDeliverable = workerText;
       recordRunSnapshot(run);
+      await replayStore.saveSnapshot({
+        summary: run,
+        evidenceGraph: evidenceGraph.toSnapshot(),
+        realityGate,
+      });
       params.emit({type: 'awaiting_hitl', run});
 
-      const decision = await new Promise<{approved: boolean; note?: string}>(
-        (resolve) => {
-          const timeoutId = setTimeout(() => {
-            pendingHitl.delete(runId);
-            resolve({approved: false, note: 'HITL approval timed out (10m)'});
-          }, HITL_TIMEOUT_MS);
-          pendingHitl.set(runId, {resolve, timeoutId});
-        }
-      );
+      const decision = await new Promise<{
+        approved: boolean;
+        note?: string;
+        actorId?: string;
+        aborted?: boolean;
+      }>((resolve) => {
+        const timeoutId = setTimeout(() => {
+          pendingHitl.delete(runId);
+          resolve({approved: false, note: 'HITL approval timed out (10m)'});
+        }, HITL_TIMEOUT_MS);
+
+        const onAbort = () => {
+          clearTimeout(timeoutId);
+          pendingHitl.delete(runId);
+          resolve({
+            approved: false,
+            aborted: true,
+            note: 'Client disconnected while awaiting HITL decision.',
+          });
+        };
+        params.signal?.addEventListener('abort', onAbort, {once: true});
+
+        pendingHitl.set(runId, {
+          tenantId: identity.tenantId,
+          timeoutId,
+          resolve: (dec) => {
+            params.signal?.removeEventListener('abort', onAbort);
+            resolve(dec);
+          },
+        });
+      });
+
+      if (decision.aborted) {
+        assertNotAborted(params.signal);
+      }
       hitlApproved = decision.approved;
-      hitlNote = decision.note?.trim() || (hitlApproved ? 'Approved by XR operator' : 'Rejected by XR operator');
+      hitlNote =
+        decision.note?.trim() ||
+        (hitlApproved
+          ? `Approved by ${decision.actorId ?? 'XR operator'}`
+          : `Rejected by ${decision.actorId ?? 'XR operator'}`);
     }
 
-    const reproducibilityHash = crypto
-      .createHash('sha256')
-      .update(
-        JSON.stringify({
-          runId,
-          goal,
-          workerModel,
-          judgeModel,
-          compiledGraph,
-          groundingUris: groundingSources.map((g) => g.uri),
-          sandboxExit: sandboxOutcome?.sandbox.exitOk ?? null,
-          verdict: verificationReport.verdict,
-          hitlApproved,
-        })
-      )
-      .digest('hex')
-      .slice(0, 16);
+    const artifactNode = evidenceGraph.addNode({
+      id: 'final-deliverable',
+      kind: 'ARTIFACT',
+      label: hitlApproved
+        ? `Release Deliverable (${realityGate.status})`
+        : 'Quarantined Deliverable',
+      content: {
+        deliverableSha256,
+        hitlApproved,
+        hitlNote,
+        realityGateStatus: realityGate.status,
+      },
+      metadata: {
+        hitlApproved,
+        realityGateStatus: realityGate.status,
+        actualWorkerModel,
+      },
+    });
+    evidenceGraph.addEdge(verifyNode.id, artifactNode.id, 'PRODUCED');
+    const finalGraphSnap = evidenceGraph.toSnapshot();
+    run.evidenceGraphSummary = evidenceGraph.toSummary();
+
+    // Full 64-hex SHA-256 over actual executed models, artifacts, evidence graph & verdict
+    const reproducibilityHash = sha256Hex({
+      runId,
+      tenantId: identity.tenantId,
+      goal,
+      requestedWorkerModel: workerModel,
+      actualWorkerModel,
+      judgeModel,
+      policyVersion: AEGIS_POLICY_VERSION,
+      compiledGraph,
+      groundingUris: groundingSources.map((g) => g.uri),
+      sandboxExit: sandboxOutcome?.sandbox.exitOk ?? null,
+      sandboxArtifactHash: sandboxOutcome?.sandbox.artifactHash ?? null,
+      deliverableSha256,
+      evidenceGraphSha256: finalGraphSnap.graphSha256,
+      realityGateStatus: realityGate.status,
+      verdict: verificationReport.verdict,
+      hitlApproved,
+    });
 
     run.reproducibilityHash = reproducibilityHash;
     run.finalDeliverable = workerText;
@@ -938,8 +1319,10 @@ export async function executeQreePipeline(params: {
       await memoryStore.record({
         kind: 'FAILURE',
         runId,
+        tenantId: identity.tenantId,
         summary: `Operator rejected release for "${goal.slice(0, 60)}": ${hitlNote}`,
-        tags: ['hitl-rejected', triage.riskTier.toLowerCase()],
+        tags: ['hitl-rejected', effectiveRiskTier.toLowerCase()],
+        source: identity.actorId,
       });
 
       const rejectedStage: QreeStageSnapshot = {
@@ -952,7 +1335,7 @@ export async function executeQreePipeline(params: {
         focusNodeId: 'policy-gate',
         executionMode: 'Deterministic',
         evidenceClass: 'FACT',
-        riskTier: triage.riskTier,
+        riskTier: effectiveRiskTier,
         humanApprovalRequired: true,
         router: {
           selectedProvider: 'Zero-Trust Firewall',
@@ -961,13 +1344,19 @@ export async function executeQreePipeline(params: {
           rationale: hitlNote,
         },
         confidence,
+        realityGate,
         traceLog: [
           `HITL REJECTED by operator: ${hitlNote}`,
-          `QUARANTINE Run ${runId} blocked from release (hash=${reproducibilityHash})`,
+          `QUARANTINE Run ${runId} blocked from release (sha256=${reproducibilityHash.slice(0, 16)})`,
         ],
         memoryWrites: [`FailureMemory: quarantined_${runId}`],
       };
-      pushStage(rejectedStage);
+      pushStage(rejectedStage, `ckpt_${runId.toLowerCase()}_rejected`);
+      await replayStore.saveSnapshot({
+        summary: run,
+        evidenceGraph: finalGraphSnap,
+        realityGate,
+      });
       params.emit({type: 'rejected', run});
       return run;
     }
@@ -976,18 +1365,29 @@ export async function executeQreePipeline(params: {
     await memoryStore.record({
       kind: 'EPISODIC',
       runId,
-      summary: `Goal: ${goal.slice(0, 120)} | Verdict: ${verificationReport.verdict} | Model: ${workerModel} | Confidence: ${Math.round(confidence.overall * 100)}%`,
-      tags: [triage.riskTier.toLowerCase(), verificationReport.verdict.toLowerCase()],
+      tenantId: identity.tenantId,
+      summary: `Goal: ${goal.slice(0, 120)} | Verdict: ${verificationReport.verdict} | RealityGate: ${realityGate.status} | Model: ${actualWorkerModel} | Confidence: ${Math.round(confidence.overall * 100)}%`,
+      tags: [
+        effectiveRiskTier.toLowerCase(),
+        verificationReport.verdict.toLowerCase(),
+        realityGate.status.toLowerCase(),
+      ],
+      confidence: confidence.overall,
+      source: actualWorkerModel,
     });
-    if (groundingSources.length > 0) {
+    if (groundingSources.length > 0 && confidence.evidence >= 0.6) {
       await memoryStore.record({
         kind: 'EVIDENCE',
         runId,
+        tenantId: identity.tenantId,
         summary: `Verified ${groundingSources.length} web sources for "${goal.slice(0, 80)}": ${groundingSources
           .slice(0, 3)
           .map((s) => s.title)
           .join('; ')}`,
         tags: ['grounded', 'search'],
+        confidence: confidence.evidence,
+        epistemicClass: 'FACT',
+        source: groundingSources[0].uri,
       });
     }
 
@@ -996,13 +1396,13 @@ export async function executeQreePipeline(params: {
       id: `${runId}-s5`,
       stageNumber: 5,
       title: 'Policy Gate & Signed Provenance Release',
-      summary: `${hitlNote}. Signed reproducibility bundle #${reproducibilityHash} (${run.totalLatencyMs}ms total, ${run.totalTokens} tokens).`,
+      summary: `${hitlNote}. Reality Gate=${realityGate.status}. SHA-256 #${reproducibilityHash.slice(0, 16)} (${run.totalLatencyMs}ms, ${run.totalTokens} tokens).`,
       activeNodes: ['policy-gate', 'deployment-gate'],
       activeConduits: ['verify-policy', 'policy-deploy'],
       focusNodeId: 'deployment-gate',
       executionMode: 'Deterministic',
       evidenceClass: sandboxOutcome?.sandbox.exitOk ? 'VERIFIED_CODE' : 'FACT',
-      riskTier: triage.riskTier,
+      riskTier: effectiveRiskTier,
       humanApprovalRequired: needsHitl,
       router: {
         selectedProvider: 'Deterministic Gate',
@@ -1017,16 +1417,23 @@ export async function executeQreePipeline(params: {
       groundingSources,
       sandboxExecution: sandboxOutcome?.sandbox,
       verificationReport,
+      realityGate,
       traceLog: [
-        `POLICY Risk=${triage.riskTier} -> ${hitlNote}`,
-        `PROVENANCE SHA-256 #${reproducibilityHash} sealed`,
+        `POLICY Risk=${effectiveRiskTier} -> ${hitlNote}`,
+        `REALITY_GATE Final=${realityGate.status} (${realityGate.requiredPassed}/${realityGate.requiredTotal})`,
+        `PROVENANCE SHA-256 ${reproducibilityHash.slice(0, 16)}... sealed`,
         `COMPLETE Total latency=${run.totalLatencyMs}ms tokens=${run.totalTokens}`,
       ],
       memoryWrites: [
         `EpisodicMemory: ${runId} persisted (${queryEmbeddingDim}D vector)`,
       ],
     };
-    pushStage(stage5);
+    pushStage(stage5, `ckpt_${runId.toLowerCase()}_completed`);
+    await replayStore.saveSnapshot({
+      summary: run,
+      evidenceGraph: finalGraphSnap,
+      realityGate,
+    });
     params.emit({type: 'completed', run});
     return run;
   } catch (error) {
@@ -1035,7 +1442,25 @@ export async function executeQreePipeline(params: {
     run.errorMessage = formatted.message;
     run.completedAt = new Date().toISOString();
     run.totalLatencyMs = Math.round(performance.now() - startedAtMs);
+    run.evidenceGraphSummary = evidenceGraph.toSummary();
     recordRunSnapshot(run);
+    replayStore.appendEvent({
+      runId,
+      tenantId: identity.tenantId,
+      topic: 'run.error',
+      actor: 'qree-kernel',
+      summary: formatted.message,
+      payload: {code: formatted.code, statusCode: formatted.statusCode},
+    });
+    await replayStore
+      .saveSnapshot({
+        summary: run,
+        evidenceGraph: evidenceGraph.toSnapshot(),
+        realityGate: run.realityGate,
+      })
+      .catch(() => {
+        // Ignore persistence errors in error path
+      });
     params.emit({
       type: 'error',
       runId,
