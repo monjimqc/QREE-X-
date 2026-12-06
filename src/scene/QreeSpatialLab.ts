@@ -17,6 +17,7 @@ import {
 import {
   fetchQreeHealth,
   fetchQreeMemory,
+  runDeterministicEvalGate,
   runLiveEvalGate,
   runQreeMissionStream,
   submitHitlDecision,
@@ -274,7 +275,9 @@ export class QreeSpatialLab extends xb.Script {
     this.playFeedbackTone(600, 0.07);
 
     try {
-      this.evalResult = await runLiveEvalGate();
+      this.evalResult = this.health?.geminiConfigured
+        ? await runLiveEvalGate()
+        : await runDeterministicEvalGate();
       this.playFeedbackTone(840, 0.1);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);

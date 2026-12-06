@@ -62,11 +62,28 @@ export async function runLiveEvalGate(): Promise<QreeEvalSuiteResult> {
   });
   const payload = (await res.json().catch(() => ({}))) as
     | QreeEvalSuiteResult
-    | {message?: string};
+    | {message?: string; code?: string};
   if (!res.ok) {
     throw new Error(
       (payload as {message?: string}).message ||
         `Live evaluation failed (${res.status})`
+    );
+  }
+  return payload as QreeEvalSuiteResult;
+}
+
+export async function runDeterministicEvalGate(): Promise<QreeEvalSuiteResult> {
+  const res = await fetch('/api/qree/eval/deterministic', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+  });
+  const payload = (await res.json().catch(() => ({}))) as
+    | QreeEvalSuiteResult
+    | {message?: string};
+  if (!res.ok) {
+    throw new Error(
+      (payload as {message?: string}).message ||
+        `Deterministic evaluation failed (${res.status})`
     );
   }
   return payload as QreeEvalSuiteResult;

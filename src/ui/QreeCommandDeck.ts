@@ -893,7 +893,9 @@ export class QreeCommandDeck extends xb.Script {
       this.overlayTitle.style.color = '#38bdf8';
       this.overlaySubtitle.text = `${activeStage.title}  |  ${activeStage.router.selectedModel}`;
     } else if (liveRun?.status === 'completed') {
-      this.overlayTitle.text = `QREE-X ∞ • SIGNED RELEASE #${liveRun.reproducibilityHash ?? 'DONE'}`;
+      const shortHash = liveRun.reproducibilityHash?.slice(0, 16) ?? 'DONE';
+      const rgTag = liveRun.realityGate ? ` • ${liveRun.realityGate.status}` : '';
+      this.overlayTitle.text = `QREE-X ∞ • SIGNED RELEASE #${shortHash}${rgTag}`;
       this.overlayTitle.style.color = '#34d399';
       this.overlaySubtitle.text = `${liveRun.totalLatencyMs}ms • ${liveRun.totalTokens} tokens • Risk ${liveRun.riskTier}`;
     } else if (liveRun?.status === 'rejected') {
@@ -930,8 +932,8 @@ export class QreeCommandDeck extends xb.Script {
     } else if (this.activeTab === 'proof') {
       this.inspectorTitle.text = 'VERIFIED EXECUTION PROOF';
       this.inspectorSubtitle.text = liveRun?.reproducibilityHash
-        ? `SHA-256 #${liveRun.reproducibilityHash} • ${liveRun.groundingSources.length} URLs`
-        : 'Deliverable, Search Citations, Sandbox & Critic';
+        ? `SHA-256 #${liveRun.reproducibilityHash.slice(0, 16)} • ${liveRun.realityGate?.status ?? 'SEALED'} • ${liveRun.groundingSources.length} URLs`
+        : 'Deliverable, Search Citations, Sandbox, Reality Gate & Critic';
       this.inspectorSubtitle.style.color = '#34d399';
     } else {
       this.inspectorTitle.text = 'LIVE EVAL GATE & MEMORY';
@@ -1021,8 +1023,17 @@ export class QreeCommandDeck extends xb.Script {
 
       if (liveRun.verificationReport) {
         const vr = liveRun.verificationReport;
+        const rg = liveRun.realityGate;
+        const eg = liveRun.evidenceGraphSummary;
         this.proofJudgeText.text =
-          `INDEPENDENT CRITIC (${vr.judgeModel})\nVerdict: ${vr.verdict}\n` +
+          `INDEPENDENT CRITIC (${vr.judgeModel})\nVerdict: ${vr.verdict}` +
+          (rg
+            ? `\nReality Gate: ${rg.status} (${rg.requiredPassed}/${rg.requiredTotal} checks)`
+            : '') +
+          (eg
+            ? `\nEvidence Graph: ${eg.nodeCount} nodes, ${eg.edgeCount} edges (#${eg.graphSha256.slice(0, 12)})`
+            : '') +
+          '\n' +
           (vr.contradictions.length
             ? `Contradictions:\n• ${vr.contradictions.join('\n• ')}\n`
             : 'Contradictions: None detected\n') +
@@ -1041,10 +1052,17 @@ export class QreeCommandDeck extends xb.Script {
     // Populate Eval & Memory Tab
     if (evalRunning) {
       this.evalResultText.text =
-        'RUNNING LIVE 4-PROBE REGRESSION SUITE...\nExecuting injection defense, VM sandbox determinism, epistemic separation & escape guard...';
+        'RUNNING REGRESSION & SECURITY SUITE...\nExecuting injection defense, isolated sandbox determinism, escape containment, Reality Gate & Evidence Graph probes...';
     } else if (evalResult) {
+      const modeTag =
+        evalResult.mode === 'deterministic'
+          ? 'DETERMINISTIC SUITE (NO API KEY REQUIRED)'
+          : 'LIVE REGRESSION GATE';
+      const scoreTag = evalResult.scorecard
+        ? ` | Rubric: ${evalResult.scorecard.totalScore}/100 (${evalResult.scorecard.recommendedPolicy.policyLevel})`
+        : '';
       this.evalResultText.text =
-        `LIVE REGRESSION GATE (${evalResult.suiteId})\nPass Rate: ${evalResult.overallPassRate}% | Total Latency: ${evalResult.totalLatencyMs}ms\nModels: ${evalResult.modelUsed}\n\n` +
+        `${modeTag} (${evalResult.suiteId})\nPass Rate: ${evalResult.overallPassRate}%${scoreTag} | Latency: ${evalResult.totalLatencyMs}ms\nEngine: ${evalResult.modelUsed}\n\n` +
         evalResult.cases
           .map(
             (c) =>

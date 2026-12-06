@@ -1,0 +1,194 @@
+{
+  "schemaVersion": "1.0.0",
+  "project": "QREE-X ∞ Spatial Agent OS",
+  "repository": "monjimqc/QREE-X-",
+  "baseCommit": "7df1239b3943877e6371c3350b10e3205ff4267a",
+  "capturedAt": "2026-12-06T00:00:00.000Z",
+  "totalFiles": 26,
+  "totalBytes": 272749,
+  "manifestDigestSha256": "0e719db1f26b81989ccb8c38c70b3ff1ff888b33c041ae788fb71d662002b394",
+  "files": [
+    {
+      "path": ".env.example",
+      "mode": "100644",
+      "bytes": 32,
+      "gitBlobSha": "869d0ea35538365b617c887cb794cb62dcba8437",
+      "sha256": "730c91fc84c5fee4cf34f4eef0c2e30f3603406de1a658bd8361cd9a9bc3b458"
+    },
+    {
+      "path": ".gitignore",
+      "mode": "100644",
+      "bytes": 88,
+      "gitBlobSha": "aada7da10207414421e86ae3ea42244dcdd42732",
+      "sha256": "a7a488a5b644bce2241efe0d33d545a2189d5c75062902e5760cf22cb84cce59"
+    },
+    {
+      "path": "bun.lock",
+      "mode": "100644",
+      "bytes": 47782,
+      "gitBlobSha": "a21a235b914530097d9beb85eb397700cb647130",
+      "sha256": "00d4acb51b0a79a4458d74354a2790afb15613b321df9c1ea734d4214d8188a1"
+    },
+    {
+      "path": "index.html",
+      "mode": "100644",
+      "bytes": 1001,
+      "gitBlobSha": "fac1717557899f5b110884770cab794541904ca3",
+      "sha256": "502abce140ba344e744c723a36c763fb289c54ffe05444a1d9512bdedebdd505"
+    },
+    {
+      "path": "metadata.json",
+      "mode": "100644",
+      "bytes": 329,
+      "gitBlobSha": "083d73a3293459f896bbf64b2b53b66d31845345",
+      "sha256": "07c6ef2e9b1439a27e09be42221d2f733e14cb2414484005216ce94dda423824"
+    },
+    {
+      "path": "package.json",
+      "mode": "100644",
+      "bytes": 1066,
+      "gitBlobSha": "eea276ce85846d241745b43b3cc890b3de08f440",
+      "sha256": "d86e246224b1f687da2660cb2672b851ad95c2647e4f2da3096e97b68f991756"
+    },
+    {
+      "path": "public/assets/aistudio/Paste_December_03__2026_-_3_09PM_40a5dfcd",
+      "mode": "100644",
+      "bytes": 40400,
+      "gitBlobSha": "0c9098e8dedcf63059e86f15c799de7bcef0ebec",
+      "sha256": "40a5dfcdbf371d6205a0f18a9d4b6826ac937e6b91231a8f909d9e0a7365c07a"
+    },
+    {
+      "path": "server.ts",
+      "mode": "100644",
+      "bytes": 5617,
+      "gitBlobSha": "dd6401951b55fc8595723a5f2f73c9930edd6e4e",
+      "sha256": "92095583f54b578b60163b227420a5de50dd8456c0a6ddc70090ee9df822da54"
+    },
+    {
+      "path": "src/bg.svg",
+      "mode": "100644",
+      "bytes": 4416,
+      "gitBlobSha": "f611f40035429a97a973842c43a7e6d9f66558a4",
+      "sha256": "b20f52cf5e4576bd51672262b0ba2ab93f846b93012bc6f02cb112825e907f8f"
+    },
+    {
+      "path": "src/data/qreeArchitecture.ts",
+      "mode": "100644",
+      "bytes": 19515,
+      "gitBlobSha": "a1e47dbe363d6271ad20a4421845b34baa43b3bc",
+      "sha256": "de22ecfaf72120c9bec5d575a9945b360d4a007c4b518747c6420b64f035ed37"
+    },
+    {
+      "path": "src/index.css",
+      "mode": "100644",
+      "bytes": 2441,
+      "gitBlobSha": "176a087cf43c4c436716ad7b302ca0f25f1c8556",
+      "sha256": "c8ac2741eeb480974558e830f6a6153d0be185f8318cb8487dbca2e6bd00f7ad"
+    },
+    {
+      "path": "src/index.ts",
+      "mode": "100644",
+      "bytes": 514,
+      "gitBlobSha": "68977e48516a0ae48cb85bb8dfcb8722a23e7995",
+      "sha256": "23df6686a09d9c40ad091d8a91ab02f33bd97df9d72778fb7591ccfd27f32724"
+    },
+    {
+      "path": "src/scene/FabricNodeMesh.ts",
+      "mode": "100644",
+      "bytes": 11894,
+      "gitBlobSha": "3ee60a621db2203fef0954a0974baa176de3d669",
+      "sha256": "4425b9744939eff4dde07e6b0b1b0e5a6e95054971e3b72b74928f7356c01db3"
+    },
+    {
+      "path": "src/scene/HolographicPlinth.ts",
+      "mode": "100644",
+      "bytes": 6357,
+      "gitBlobSha": "a51933b1b6cbf570e54733bf3fd1fdcc5b3e7443",
+      "sha256": "a5c0a37848f5eb416cfcfa813a3f8356cbe48e3555defd163e85b045bb01ae91"
+    },
+    {
+      "path": "src/scene/QreeSpatialLab.ts",
+      "mode": "100644",
+      "bytes": 14895,
+      "gitBlobSha": "10159bc77ed431772fc0a6657c2545afec91d154",
+      "sha256": "af8a36e51539ef44348e5033cb644329e00fd8e7b0e571a5333ec7c6cdf26cb1"
+    },
+    {
+      "path": "src/scene/SignalFlowSystem.ts",
+      "mode": "100644",
+      "bytes": 7105,
+      "gitBlobSha": "98827f7433eb79dd5899b41c9d35531dbf0f7af8",
+      "sha256": "60fc7873d25b77d7f3d476cedb6c0fcec0a44bbe92747c09606cea2592f112cd"
+    },
+    {
+      "path": "src/server/evalRunner.ts",
+      "mode": "100644",
+      "bytes": 6592,
+      "gitBlobSha": "81c4c90bbaba3749b4c785f410c20204aca9a478",
+      "sha256": "2fcba2e7f2c1e0d7f96e20dcae3e9602af211db158802f0ed65d9c3cf9cfe657"
+    },
+    {
+      "path": "src/server/geminiClients.ts",
+      "mode": "100644",
+      "bytes": 6753,
+      "gitBlobSha": "c115a49119e79384b0743be015694ed90988a830",
+      "sha256": "9acc97cb65914d1c521862267ac30a40c0b8cb4aae705baadbce07c6d56abad2"
+    },
+    {
+      "path": "src/server/memoryStore.ts",
+      "mode": "100644",
+      "bytes": 4856,
+      "gitBlobSha": "7bd2a5f9a0bb0330cb45e61b308d3970c0dffb91",
+      "sha256": "d133f8c452926821612fd9e4da4491bcae2a575caba63e774e2097b2c140a051"
+    },
+    {
+      "path": "src/server/qreeKernel.ts",
+      "mode": "100644",
+      "bytes": 40550,
+      "gitBlobSha": "7cfc726e8fc3c832ef7232e5d82e1aeffcb7a9cc",
+      "sha256": "a111a8eca1e649b3963d01e4541123e7a170668231e1ae5d69da284f52591cd8"
+    },
+    {
+      "path": "src/server/sandboxRunner.ts",
+      "mode": "100644",
+      "bytes": 4284,
+      "gitBlobSha": "a029e8d20a013f08216184ff3de3a014648a1ed0",
+      "sha256": "696b3da8328b265dcb991c26b4747442fd0ce8557f1681081a055784c76964c5"
+    },
+    {
+      "path": "src/services/qreeClient.ts",
+      "mode": "100644",
+      "bytes": 3789,
+      "gitBlobSha": "16e4c0aeef26d92f75635b2303d0b200c7d20be2",
+      "sha256": "74719981d91aaf64a732bea5ca72a78c1433035520f6d12aa5f9c0000bce2174"
+    },
+    {
+      "path": "src/shared/qreeTypes.ts",
+      "mode": "100644",
+      "bytes": 4175,
+      "gitBlobSha": "45a1f1a153e29bbec82f655a2efa584542cba4b3",
+      "sha256": "e9f037b11612bb1f7fa86041bfea08b7076f3bc0002c9c57cdfb844526867584"
+    },
+    {
+      "path": "src/ui/QreeCommandDeck.ts",
+      "mode": "100644",
+      "bytes": 36542,
+      "gitBlobSha": "1c4bb4433675b42d5b5683eeb0db79d696cd6b73",
+      "sha256": "aa5f4e983f417a48b36a4ff1f5b50dac2750ce4e51e2eb9257e6f5fa9fc6d95e"
+    },
+    {
+      "path": "tsconfig.json",
+      "mode": "100644",
+      "bytes": 730,
+      "gitBlobSha": "619cfa715cc8a3bcacc5f5c63a5e1731f13e6ab5",
+      "sha256": "a35f0759083ec15aaef2871fb9014a9d0a0690818ee3888b4ae5fe709976eaca"
+    },
+    {
+      "path": "vite.config.ts",
+      "mode": "100644",
+      "bytes": 1026,
+      "gitBlobSha": "6db5578a7a6c58ec75b1b5dd378a87f3c395eb27",
+      "sha256": "a000a0a1d6c8f5b09ca722403af922bb415f47224f91a584c436d701ea83cedc"
+    }
+  ]
+}
